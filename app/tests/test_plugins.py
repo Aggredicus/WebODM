@@ -1,9 +1,15 @@
 import os
 import shutil
+import json
+import hashlib
+import urllib.request
 
 import sys
+import time
 
+from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client
 from rest_framework import status
 
@@ -15,7 +21,19 @@ from app.plugins import get_plugin_by_name
 from app.plugins import sync_plugin_db, get_plugins_persistent_path
 from app.plugins.data_store import InvalidDataStoreValue
 from app.plugins.pyutils import parse_requirements, compute_file_md5, requirements_installed
+from app.plugins.functions import build_plugins
 from .classes import BootTestCase
+
+
+def fetch(url, timeout, retries=5):
+    for i in range(retries + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "WebODM"}), timeout=timeout) as r:
+                return r.read()
+        except Exception:
+            if i == retries:
+                raise
+            time.sleep(2 ** i)
 
 
 class TestPlugins(BootTestCase):
@@ -67,8 +85,8 @@ class TestPlugins(BootTestCase):
         res = client.get('/dashboard/')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
-        self.assertContains(res, "<link href='/plugins/test/test.css' rel='stylesheet' type='text/css'>", html=True)
-        self.assertContains(res, "<script src='/plugins/test/test.js'></script>", html=True)
+        self.assertContains(res, "<link href='/plugins/test/test.css?v=0.1.0' rel='stylesheet' type='text/css'>", html=True)
+        self.assertContains(res, "<script src='/plugins/test/test.js?v=0.1.0'></script>", html=True)
 
         # And our menu entry
         self.assertContains(res, '<li><a href="/plugins/test/menu_url/"><i class="test-icon"></i> Test</a></li>', html=True)
@@ -132,11 +150,33 @@ class TestPlugins(BootTestCase):
         self.assertFalse(test_plugin.get_python_packages_path() in sys.path)
 
         # Parse requirements test
-        self.assertEqual(parse_requirements(test_plugin.get_path("requirements.txt"))[0], "pyodm")
+        self.assertEqual(parse_requirements(test_plugin.get_path("requirements.txt"))[0], "pyodx")
 
         # Current plugin test
         self.assertEqual(test_plugin.get_current_plugin_test(), test_plugin)
 
+
+    def test_plugin_locale(self):
+        mo_file = os.path.join(settings.BASE_DIR, 'coreplugins', 'test', 'locale', 'it', 'LC_MESSAGES', 'django.mo')
+        if os.path.exists(mo_file):
+            os.remove(mo_file)
+
+        build_plugins()
+
+        # .mo files are built
+        self.assertTrue(os.path.exists(mo_file))
+
+        enable_plugin("test")
+        client = Client()
+
+        # Check default locale
+        res = client.get('/plugins/test/app_mountpoint/')
+        self.assertContains(res, "Hello world!")
+
+        # Translation also works
+        res = client.get('/plugins/test/app_mountpoint/', HTTP_ACCEPT_LANGUAGE='it')
+        self.assertContains(res, "Ciao mondo!")
+        self.assertNotContains(res, "Hello world!")
 
     def test_plugin_datastore(self):
         enable_plugin("test")
@@ -203,7 +243,7 @@ class TestPlugins(BootTestCase):
 
         # Cannot toggle plugins as normal user
         res = c.get('/admin/app/plugin/test/disable/', follow=True)
-        self.assertRedirects(res, '/admin/login/?next=/admin/app/plugin/test/disable/')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
 
         c.login(username='testsuperuser', password='test1234')
 
@@ -212,8 +252,11 @@ class TestPlugins(BootTestCase):
         # Test plugin is enabled
         res = c.get('/admin/app/plugin/')
         self.assertContains(res, '<a class="button" href="#" disabled>Enable</a>')
-        self.assertContains(res, "<script src='/plugins/test/test.js'></script>")
+        self.assertContains(res, "<script src='/plugins/test/test.js?v=0.1.0'></script>")
 
+        self.assertContains(res, 'data-can-build="true"')
+        self.assertContains(res, 'data-webodm-version="{}"'.format(settings.VERSION))
+                
         # Disable
         res = c.get('/admin/app/plugin/test/disable/', follow=True)
         self.assertEqual(res.status_code, status.HTTP_200_OK)
@@ -224,7 +267,7 @@ class TestPlugins(BootTestCase):
 
         # Test plugin has been disabled
         self.assertContains(res, '<a class="button" href="#" disabled>Disable</a>')
-        self.assertNotContains(res, "<script src='/plugins/test/test.js'></script>")
+        self.assertNotContains(res, "<script src='/plugins/test/test.js?v=0.1.0'></script>")
 
         # Re-enable
         res = c.get('/admin/app/plugin/test/enable/', follow=True)
@@ -263,14 +306,14 @@ class TestPlugins(BootTestCase):
 
         # Cannot upload new plugins anonymously
         res = c.post('/admin/app/plugin/actions/upload/', {'file': plugin_file}, follow=True)
-        self.assertRedirects(res, '/admin/login/?next=/admin/app/plugin/actions/upload/')
+        self.assertRedirects(res, '/login/?next=/admin/app/plugin/actions/upload/')
         self.assertFalse(os.path.exists(get_plugins_persistent_path("testabc")))
         plugin_file.seek(0)
 
         # Cannot upload plugins as a normal user
         c.login(username='testuser', password='test1234')
         res = c.post('/admin/app/plugin/actions/upload/', {'file': plugin_file}, follow=True)
-        self.assertRedirects(res, '/admin/login/?next=/admin/app/plugin/actions/upload/')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
         self.assertFalse(os.path.exists(get_plugins_persistent_path("testabc")))
         self.assertEqual(Plugin.objects.filter(pk='testabc').count(), 0)
         plugin_file.seek(0)
@@ -280,7 +323,7 @@ class TestPlugins(BootTestCase):
         res = c.post('/admin/app/plugin/actions/upload/', {'file': plugin_file}, follow=True)
         self.assertRedirects(res, '/admin/app/plugin/')
         messages = list(res.context['messages'])
-        self.assertTrue('Plugin added successfully' in str(messages[0]))
+        self.assertTrue('installed successfully' in str(messages[0]))
         self.assertTrue(os.path.exists(get_plugins_persistent_path("testabc")))
         plugin_file.seek(0)
 
@@ -307,6 +350,30 @@ class TestPlugins(BootTestCase):
         res = c.get('/plugins/testabc/file.txt')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
+        # Can install the dronedb plugin from the plugin repository
+        repo = "https://plugins.webodm.org"
+        index = json.loads(fetch(repo + "/index.json", 30))
+        ddb = [p for p in index['plugins'] if p['id'] == 'dronedb'][0]
+        ddb_zip = fetch(repo + ddb['url'], 60)
+        self.assertEqual(hashlib.sha256(ddb_zip).hexdigest(), ddb['sha256'])
+
+        res = c.post('/admin/app/plugin/actions/upload/', {
+            'file': SimpleUploadedFile('dronedb.zip', ddb_zip, content_type='application/zip'),
+            'sha256': ddb['sha256'],
+            'json': '1'
+        })
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.json()['success'], res.json()['message'])
+        self.assertEqual(Plugin.objects.filter(pk='dronedb').count(), 1)
+
+        ddb_plugin = get_plugin_by_name('dronedb', only_active=False)
+        self.assertFalse(ddb_plugin is None)
+
+        res = c.get('/admin/app/plugin/dronedb/delete/', follow=True)
+        self.assertRedirects(res, '/admin/app/plugin/')
+        self.assertEqual(Plugin.objects.filter(pk='dronedb').count(), 0)
+        self.assertFalse(os.path.exists(get_plugins_persistent_path("dronedb")))
+        
         c.logout()
 
         # Can still access the paths as anonymous
@@ -322,7 +389,7 @@ class TestPlugins(BootTestCase):
         # Cannot delete plugin as normal user
         c.login(username='testuser', password='test1234')
         res = c.get('/admin/app/plugin/testabc/delete/', follow=True)
-        self.assertRedirects(res, '/admin/login/?next=/admin/app/plugin/testabc/delete/')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
 
         # Can delete plugin as admin
         c.login(username='testsuperuser', password='test1234')

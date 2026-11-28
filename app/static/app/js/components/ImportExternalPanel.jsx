@@ -5,14 +5,14 @@ import Dropzone from '../vendor/dropzone';
 import csrf from '../django/csrf';
 import ErrorMessage from './ErrorMessage';
 import UploadProgressBar from './UploadProgressBar';
-import { _ } from '../classes/gettext';
+import { _, interpolate } from '../classes/gettext';
 import $ from 'jquery';
 
 const ASSET_TYPES = [
   { key: 'orthophoto', label: _('Orthophoto'), icon: 'fa fa-map', accept: '.tif', mimeTypes: 'image/tiff' },
   { key: 'dsm', label: _('Surface Model'), icon: 'fa fa-chart-area', accept: '.tif', mimeTypes: 'image/tiff' },
   { key: 'dtm', label: _('Terrain Model'), icon: 'fa fa-chart-area', accept: '.tif', mimeTypes: 'image/tiff' },
-  { key: 'pointcloud', label: _('Point Cloud'), icon: 'fa fa-braille', accept: '.laz,.las', mimeTypes: 'application/vnd.laszip,application/vnd.las' },
+  { key: 'pointcloud', label: _('Point Cloud'), icon: 'fa fa-pointcloud', accept: '.laz,.las', mimeTypes: 'application/vnd.laszip,application/vnd.las' },
   { key: 'texturedmodel', label: _('Textured Model'), icon: 'fab fa-connectdevelop', accept: '.glb', mimeTypes: 'gltf-binary' }
 ];
 
@@ -150,7 +150,7 @@ class ImportExternalPanel extends React.Component {
   };
 
   defaultTaskName = () => {
-    return `Task of ${new Date().toISOString()}`;
+    return interpolate(_("Task of %(date)s"), { date: new Date().toISOString() });
   }
 
   initTask = () => {

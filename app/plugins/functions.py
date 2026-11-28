@@ -7,6 +7,7 @@ import traceback
 import platform
 
 import json
+import glob
 
 import shutil
 from functools import reduce
@@ -83,9 +84,21 @@ def clear_plugins_cache():
 
 def build_plugins():
     for plugin in get_plugins():
+        # Build translations (.po --> .mo) if needed
+        if plugin.path_exists("locale"):
+            for po in glob.glob(plugin.get_path("locale", "*", "LC_MESSAGES", "*.po")):
+                mo = po[:-3] + ".mo"
+                if not os.path.exists(mo) or os.path.getmtime(po) > os.path.getmtime(mo):
+                    logger.info("Building {}".format(mo))
+                    try:
+                        subprocess.call(["msgfmt", "--check-format", "-o", mo, po])
+                    except FileNotFoundError:
+                        logger.warning("msgfmt is not installed, cannot build translations for {}".format(plugin))
+                        break
+
         # Check for package.json in public directory
         # and run npm install if needed
-        if plugin.path_exists("public/package.json") and not plugin.path_exists("public/node_modules"):
+        if plugin.path_exists("public", "package.json") and not plugin.path_exists("public", "node_modules") and not plugin.path_exists("public", "build"):
             logger.info("Running npm install for {}".format(plugin))
 
             try:
@@ -129,7 +142,7 @@ def build_plugins():
             if settings.DEV and webpack_watch_process_count() <= 2 and settings.DEV_WATCH_PLUGINS:
                 logger.info("Running webpack with watcher for {}".format(plugin.get_name()))
                 subprocess.Popen(['webpack-cli', '--watch'], cwd=plugin.get_path("public"))
-            elif not plugin.path_exists("public/build"):
+            elif not plugin.path_exists("public", "build"):
                 logger.info("Running webpack for {}".format(plugin.get_name()))
 
                 try:
@@ -165,6 +178,10 @@ def register_plugins():
         except Exception as e:
             disable_plugin(plugin.get_name())
             logger.warning("Cannot register {}: {}".format(plugin, str(e)))
+
+def register_plugin_locales():
+    for plugin in get_active_plugins():
+        plugin.register_locale()
 
 def valid_plugin(plugin_path):
     initpy_path = os.path.join(plugin_path, "__init__.py")

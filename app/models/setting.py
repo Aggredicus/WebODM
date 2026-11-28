@@ -23,13 +23,17 @@ class Setting(models.Model):
                                       processors=[ResizeToFit(36, 36)],
                                       format='PNG',
                                       options={'quality': 90})
+    app_logo_108 = ImageSpecField(source='app_logo',
+                                      processors=[ResizeToFit(108, 108)],
+                                      format='PNG',
+                                      options={'quality': 90})
     app_logo_favicon = ImageSpecField(source='app_logo',
                                       processors=[ResizeToFit(48, 48)],
                                       format='PNG',
                                       options={'quality': 90})
 
     organization_name = models.CharField(default='WebODM', max_length=255, blank=True, null=True, help_text=_("The name of your organization"), verbose_name=_("Organization name"))
-    organization_website = models.URLField(default='https://github.com/OpenDroneMap/WebODM/', max_length=255, blank=True, null=True, help_text=_("The website URL of your organization"), verbose_name=_("Organization website"))
+    organization_website = models.URLField(default='https://github.com/WebODM/WebODM/', max_length=255, blank=True, null=True, help_text=_("The website URL of your organization"), verbose_name=_("Organization website"))
     theme = models.ForeignKey(Theme, blank=False, null=False, on_delete=models.DO_NOTHING, verbose_name=_("Theme"),
                               help_text=_("Active theme"))
 

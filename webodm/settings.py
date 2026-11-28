@@ -2,7 +2,6 @@ import os, sys, json
 
 import datetime
 
-import tzlocal
 from django.contrib.messages import constants as messages
 
 # Build paths inside the project like this: os.path.join(BASE_DIR, ...)
@@ -45,6 +44,9 @@ DEBUG = os.environ.get('WO_DEBUG', 'YES') == 'YES' or TESTING
 DEV = os.environ.get('WO_DEV', 'NO') == 'YES' and not TESTING
 DEV_WATCH_PLUGINS = DEV and os.environ.get('WO_DEV_WATCH_PLUGINS', 'NO') == 'YES'
 SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = os.environ.get('WO_SSL', 'NO') == 'YES'
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_CROSS_ORIGIN_OPENER_POLICY = None
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
 INTERNAL_IPS = ['127.0.0.1']
 
 ALLOWED_HOSTS = ['*']
@@ -56,6 +58,10 @@ APP_DEFAULT_LOGO = os.path.join('app', 'static', 'app', 'img', 'logo512.png')
 # In single user mode, a default admin account is created and automatically
 # used so that no login windows are displayed
 SINGLE_USER_MODE = False
+
+# Enable a mechanism to override DNS resolution
+# in cases where the machine might have a misconfigured DNS
+DNS_RESOLUTION_FALLBACK = None # ['8.8.8.8', '1.1.1.1'] # Google, Cloudflare
 
 # URL to redirect to if there are no processing nodes when visiting the dashboard
 PROCESSING_NODES_ONBOARDING = None
@@ -91,17 +97,14 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'django.contrib.gis',
     'django_filters',
     'guardian',
     'rest_framework',
     'rest_framework_nested',
     'drf_yasg',
-    'webpack_loader',
     'corsheaders',
     'colorfield',
     'imagekit',
-    'codemirror2',
     'app',
     'nodeodm',
 ]
@@ -127,7 +130,7 @@ WSGI_APPLICATION = 'webodm.wsgi.application'
 
 DATABASES = {
     'default': {
-        'ENGINE': os.environ.get('WO_DATABASE_ENGINE', 'django.contrib.gis.db.backends.postgis'),
+        'ENGINE': os.environ.get('WO_DATABASE_ENGINE', 'django.db.backends.postgresql'),
         'NAME': os.environ.get('WO_DATABASE_NAME', 'webodm_dev'),
         'USER': os.environ.get('WO_DATABASE_USER', 'postgres'),
         'PASSWORD': os.environ.get('WO_DATABASE_PASSWORD', 'postgres'),
@@ -166,10 +169,12 @@ AUTHENTICATION_BACKENDS = (
 # https://docs.djangoproject.com/en/1.10/topics/i18n/
 
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = tzlocal.get_localzone().zone
+TIME_ZONE = 'Etc/UTC'
 USE_I18N = True
-USE_L10N = True
 USE_TZ = True
+
+# https://docs.djangoproject.com/en/6.1/topics/db/models/#automatic-primary-key-fields
+DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'
 
 LOCALE_PATHS = [
     os.path.join(BASE_DIR, 'locale')
@@ -199,14 +204,6 @@ FILE_UPLOAD_HANDLERS = [
 ]
 
 # Webpack
-WEBPACK_LOADER = {
-    'DEFAULT': {
-        'BUNDLE_DIR_NAME': 'app/bundles/',
-        'STATS_FILE': os.path.join(BASE_DIR, 'webpack-stats.json'),
-    }
-}
-
-
 # Logging
 LOGGING = {
     'version': 1,
@@ -242,10 +239,9 @@ LOGGING = {
             'handlers': ['console'],
             'level': 'INFO',
         },
-        'apscheduler.executors.default': {
-            'handlers': ['console'],
-            'level': 'WARNING',
-        }
+        'gunicorn.http.wsgi': {
+            'level': 'ERROR',
+        },
     }
 }
 
@@ -255,18 +251,21 @@ LOGIN_REDIRECT_URL = '/dashboard/'
 LOGIN_URL = '/login/'
 
 # CORS (very relaxed settings, users might want to change this in production)
-CORS_ORIGIN_ALLOW_ALL = True
+CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 SESSION_COOKIE_SAMESITE = None
 
 # File uploads
+MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'app', 'media')
 if TESTING:
     MEDIA_ROOT = os.path.join(BASE_DIR, 'app', 'media_test')
 MEDIA_TMP = os.path.join(MEDIA_ROOT, 'tmp')
 MEDIA_CACHE = os.path.join(MEDIA_ROOT, 'CACHE')
+MEDIA_GRIDS = os.path.join(MEDIA_ROOT, 'grids')
 
 FILE_UPLOAD_TEMP_DIR = MEDIA_TMP
+SILENCED_SYSTEM_CHECKS = ['files.E001']
 
 TEMPLATES = [
     {
@@ -310,7 +309,7 @@ REST_FRAMEWORK = {
   'DEFAULT_AUTHENTICATION_CLASSES': (
     'rest_framework.authentication.SessionAuthentication',
     'rest_framework.authentication.BasicAuthentication',
-    'rest_framework_jwt.authentication.JSONWebTokenAuthentication',
+    'app.api.authentication.JSONWebTokenAuthentication',
     'app.api.authentication.JSONWebTokenAuthenticationQS',
   ),
   'PAGE_SIZE': 10,
@@ -319,6 +318,7 @@ REST_FRAMEWORK = {
 
 JWT_AUTH = {
     'JWT_EXPIRATION_DELTA': datetime.timedelta(hours=6),
+    'JWT_ALLOW_REFRESH': True,
 }
 
 # Celery
@@ -356,8 +356,37 @@ NODE_OFFLINE_MINUTES = 5
 # and assumes that all nodes are always online, avoiding polling
 NODE_OPTIMISTIC_MODE = False
 
+# Number of parallel connections for uploading/downloading to/from processing nodes
+NODE_CONNECTIONS = 6
+
 # URL to external auth endpoint
 EXTERNAL_AUTH_ENDPOINT = ''
+
+# OpenID Connect (OIDC) authentication
+OIDC_AUTH_PROVIDERS = []
+
+# OpenID Connect (IODC) list of authorized e-mails
+# when set, rejects any user who's email does not match an entry (domain-wide matches supported)
+# e.g. ["@myorg.com", "exactuser@otherorg.com"]
+OIDC_AUTH_EMAILS = None
+
+# When turned on, updates the user's profile information in WebODM from OIDC profile data
+# Will additionally request the "profile" OIDC scope
+OIDC_UPDATE_PROFILE = False
+
+# List any custom OIDC scopes needed for custom claims
+OIDC_CUSTOM_SCOPES = []
+
+# OIDC Claims to check for automatic group assignments
+# List the names of the OIDC claims to check, the values returned in those claims should
+# be the names of the groups to be assigned
+OIDC_GROUPS_CLAIMS = []
+
+# Create any groups returned in the claims listed in OIDC_GROUPS_CLAIMS that don't exist
+OIDC_CREATE_GROUPS = False
+
+# List any manually managed groups other than 'Default' that you don't want OIDC users removed from
+OIDC_IGNORE_GROUPS = []
 
 # Enable cluster mode for this instance by setting an integer ID >= 1
 CLUSTER_ID = None
@@ -368,6 +397,9 @@ CLUSTER_URL = ''
 
 # URL to a page where a user can reset the password
 RESET_PASSWORD_LINK = ''
+
+# Additional HTML code to add at the bottom of pages
+HTML_AFTER_BODY = ''
 
 # Number of hours before tasks are automatically deleted
 # from an account that is exceeding a disk quota
@@ -398,13 +430,19 @@ WORKERS_MAX_TIME_LIMIT = None
 AUTO_LOGIN_USER = None
 
 # Link to GCP docs
-GCP_DOCS_LINK = "https://docs.opendronemap.org/gcp/#gcp-file-format"
+GCP_DOCS_LINK = "https://docs.webodm.org/ground-control-points/#gcp-file-format"
 
 # Link to general docs
-DOCS_LINK = "https://docs.opendronemap.org"
+DOCS_LINK = "https://docs.webodm.org"
+
+# Link to Splat docs
+SPLAT_DOCS_LINK = "https://docs.webodm.org/gaussian-splats/#software"
 
 # Link to task options docs
-TASK_OPTIONS_DOCS_LINK = "https://docs.opendronemap.org/arguments/"
+TASK_OPTIONS_DOCS_LINK = ""
+
+# Whether to show deprecation messages
+DEPRECATION_WARNINGS = True
 
 # Whether to display onboarding instructions and 
 # automatically create a first project on first login

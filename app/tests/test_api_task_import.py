@@ -213,7 +213,8 @@ class TestApiTask(BootTransactionTestCase):
                 'dzuuid': 'abc-test',
                 'dzchunkindex': 0,
                 'dztotalchunkcount': 2,
-                'dzchunkbyteoffset': 0
+                'dzchunkbyteoffset': 0,
+                'public': True
             }, format="multipart")
             self.assertEqual(res.status_code, status.HTTP_200_OK)
             self.assertTrue(res.data['uploaded'])
@@ -224,7 +225,8 @@ class TestApiTask(BootTransactionTestCase):
                 'dzuuid': 'abc-test',
                 'dzchunkindex': 1,
                 'dztotalchunkcount': 2,
-                'dzchunkbyteoffset': chunk_1_size
+                'dzchunkbyteoffset': chunk_1_size,
+                'public': True
             }, format="multipart")
             self.assertEqual(res.status_code, status.HTTP_201_CREATED)
             chunk_2.close()
@@ -242,6 +244,7 @@ class TestApiTask(BootTransactionTestCase):
 
             self.assertEqual(file_import_task.import_url, "file://all.zip")
             self.assertEqual(file_import_task.images_count, 1)
+            self.assertTrue(file_import_task.public)
 
     def test_backup(self):
         client = APIClient()
@@ -285,7 +288,10 @@ class TestApiTask(BootTransactionTestCase):
             task.name = "Backup test"
             task.potree_scene = {'saved': True}
             task.public = True
+            task.crop = {"type":"Polygon","coordinates":[[[-91.99424117803576,46.84230591442068],[-91.99366182088853,46.84228940253027],[-91.99393808841705,46.84257010397711],[-91.99424117803576,46.84230591442068]]]}
             task.save()
+            task.refresh_from_db()
+            self.assertTrue(task.crop is not None)
 
             self.assertEqual(task.status, status_codes.COMPLETED)
 
@@ -329,6 +335,7 @@ class TestApiTask(BootTransactionTestCase):
             self.assertEqual(file_import_task.name, "Backup test")
             self.assertTrue('saved' in file_import_task.potree_scene)
             self.assertEqual(file_import_task.public, True)
+            self.assertEqual(file_import_task.crop, task.crop)
             
             # Can access assets
             res = client.get("/api/projects/{}/tasks/{}/assets/odm_orthophoto/odm_orthophoto.tif".format(project.id, file_import_task.id))

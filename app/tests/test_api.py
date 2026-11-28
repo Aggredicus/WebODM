@@ -6,7 +6,7 @@ from guardian.shortcuts import assign_perm, get_objects_for_user
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
-from rest_framework_jwt.settings import api_settings
+from app.api.authentication import JWT_AUTH_HEADER_PREFIX
 
 from app import pending_actions
 from app.models import Project, Task
@@ -332,6 +332,37 @@ class TestApi(BootTestCase):
         self.assertTrue(task.pending_action != 0)
         self.assertTrue(len(res.data['can_rerun_from']) == 0)
 
+    def test_task_create_perms(self):
+        client = APIClient()
+        client.login(username="testuser", password="test1234")
+
+        user = User.objects.get(username="testuser")
+        project = Project.objects.get(name="User Test Project")
+        other_project = Project.objects.get(name="User 2 Test Project")
+        pnode = ProcessingNode.objects.create(hostname="localhost", port=999)
+        self.assertFalse(user.has_perm('view_processingnode', pnode))
+
+        # Cannot create a task that lands in another user's project
+        res = client.post('/api/projects/{}/tasks/'.format(project.id), {'partial': True, 'project': other_project.id}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Task.objects.filter(project=other_project).count(), 0)
+
+        task = Task.objects.create(project=project)
+
+        with open("app/fixtures/tiny_drone_image.jpg", 'rb') as image:
+            # Cannot move a task into another user's project via upload
+            res = client.post('/api/projects/{}/tasks/{}/upload/'.format(project.id, task.id), {'images': image, 'project': other_project.id}, format='multipart')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+        task.refresh_from_db()
+        self.assertEqual(task.project.id, project.id)
+
+        with open("app/fixtures/tiny_drone_image.jpg", 'rb') as image:
+            # Cannot assign a processing node the user has no access to via upload
+            res = client.post('/api/projects/{}/tasks/{}/upload/'.format(project.id, task.id), {'images': image, 'processing_node': pnode.id}, format='multipart')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        task.refresh_from_db()
+        self.assertIsNone(task.processing_node)
+
     def test_processingnodes(self):
         client = APIClient()
 
@@ -498,6 +529,10 @@ class TestApi(BootTestCase):
 
         settings.NODE_OPTIMISTIC_MODE = False
 
+        # Test refresh, nothing should change
+        res = client.get('/api/processingnodes/?refresh=1')
+        self.assertEqual(len(res.data), 3)
+
     def test_token_auth(self):
         client = APIClient()
 
@@ -532,6 +567,6 @@ class TestApi(BootTestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
         # Can access resources by passing token via header
-        client = APIClient(HTTP_AUTHORIZATION="{0} {1}".format(api_settings.JWT_AUTH_HEADER_PREFIX, token))
+        client = APIClient(HTTP_AUTHORIZATION="{0} {1}".format(JWT_AUTH_HEADER_PREFIX, token))
         res = client.get('/api/processingnodes/')
         self.assertEqual(res.status_code, status.HTTP_200_OK)

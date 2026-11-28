@@ -1,13 +1,20 @@
 import datetime
+import functools
+import os
 import math
 import logging
 import time
 from django import template
 from webodm import settings
-from django.utils.translation import gettext as _
+from django.utils.translation import gettext as _, get_language, get_language_info, get_supported_language_variant, to_language
+from app.oidc_providers import get_oidc_providers
 
 register = template.Library()
 logger = logging.getLogger('app.logger')
+
+@register.simple_tag
+def app_version():
+    return settings.VERSION
 
 @register.simple_tag
 def task_options_docs_link():
@@ -18,12 +25,28 @@ def gcp_docs_link():
     return settings.GCP_DOCS_LINK
 
 @register.simple_tag
+def splat_docs_link():
+    return settings.SPLAT_DOCS_LINK
+
+@register.simple_tag
 def reset_password_link():
     return settings.RESET_PASSWORD_LINK
 
 @register.simple_tag
 def has_external_auth():
     return settings.EXTERNAL_AUTH_ENDPOINT != ""
+
+@register.simple_tag
+def has_oidc_auth():
+    return len(get_oidc_providers()) > 0
+
+@register.simple_tag
+def html_after_body():
+    return settings.HTML_AFTER_BODY
+
+@register.simple_tag
+def oidc_auth_providers():
+    return get_oidc_providers()
 
 @register.filter
 def disk_size(megabytes):
@@ -67,6 +90,47 @@ def quota_exceeded_grace_period(context):
 def is_single_user_mode():
     return settings.SINGLE_USER_MODE
 
+@functools.cache
+def language_list():
+    if hasattr(settings, 'LANGUAGES'):
+        codes = [(c, n) for c, n in settings.LANGUAGES]
+    else:
+        codes = [('en', None)]
+        for path in settings.LOCALE_PATHS:
+            if not os.path.isdir(path):
+                continue
+            for d in os.listdir(path):
+                if os.path.isdir(os.path.join(path, d, 'LC_MESSAGES')):
+                    codes.append((to_language(d), None))
+
+    seen = set()
+    langs = []
+    for code, name in codes:
+        try:
+            code = get_supported_language_variant(code)
+        except LookupError:
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        try:
+            name = get_language_info(code)['name_local']
+        except KeyError:
+            name = str(name or code)
+        langs.append((code, name[:1].upper() + name[1:]))
+
+    langs.sort(key=lambda l: l[1].casefold())
+    return tuple(langs)
+
+@register.simple_tag
+def available_languages():
+    langs = language_list()
+    preferred = get_language() or ''
+    if not any(code == preferred for code, name in langs):
+        # handle regional variants (en-gb, en-us, etc.)
+        preferred = preferred.split('-')[0]
+    return [(code, name, code == preferred) for code, name in langs]
+
 @register.simple_tag
 def is_desktop_mode():
     return settings.DESKTOP_MODE
@@ -84,7 +148,7 @@ def settings_image_url(context, image):
         return ''
 
     try:
-        return "/media/" + img_cache.url
+        return img_cache.url
     except FileNotFoundError:
         logger.warning("Cannot get %s, this could mean the image was deleted." % image)
         return ''

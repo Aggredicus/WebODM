@@ -5,7 +5,9 @@ export default {
     "addTaskActionButton",
     "addNewTaskPanelItem",
     "addNewTaskButton",
-    "addImportTaskItem"
+    "addImportTaskItem",
+    "addSelectImagesItem",
+    "presetDialogOptionsReady"
   ]
 };
 

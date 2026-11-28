@@ -19,7 +19,6 @@ from django.db import transaction
 from django.http import FileResponse
 from django.http import HttpResponse
 from django.http import StreamingHttpResponse
-from django.contrib.gis.geos import Polygon
 from zipstream.ng import ZipStream
 from rest_framework import status, serializers, viewsets, filters, exceptions, permissions, parsers
 from rest_framework.decorators import action
@@ -37,7 +36,7 @@ from .tags import TagsField
 from app.security import path_traversal_check
 from django.utils.translation import gettext_lazy as _
 from .fields import PolygonGeometryField
-from app.geoutils import geom_transform_wkt_bbox, get_srs_name_units_from_epsg_or_wkt
+from app.geoutils import geom_transform_wkt_bbox, get_srs_name_units_from_epsg_or_wkt, get_rtc_offset, polygon_bbox, bbox_intersects
 from webodm import settings
 
 def flatten_files(request_files):
@@ -58,6 +57,7 @@ class TaskSerializer(serializers.ModelSerializer):
     can_rerun_from = serializers.SerializerMethodField()
     statistics = serializers.SerializerMethodField()
     extent = serializers.SerializerMethodField()
+    media = serializers.SerializerMethodField()
     tags = TagsField(required=False)
     crop = PolygonGeometryField(required=False, allow_null=True)
     srs = serializers.SerializerMethodField()
@@ -96,10 +96,31 @@ class TaskSerializer(serializers.ModelSerializer):
     def get_srs(self, obj):
         return get_srs_name_units_from_epsg_or_wkt(obj.epsg, obj.wkt)
 
+    def get_media(self, obj):
+        return len(obj.media) if obj.media else 0
+
     class Meta:
         model = models.Task
         exclude = ('orthophoto_extent', 'dsm_extent', 'dtm_extent', )
         read_only_fields = ('processing_time', 'status', 'last_error', 'created_at', 'pending_action', 'available_assets', 'size', )
+
+
+def check_processing_node_perms(request):
+    if request.data.get('processing_node'):
+        try:
+            pnode = ProcessingNode.objects.get(pk=int(request.data.get('processing_node')))
+            if not request.user.has_perm("view_processingnode", pnode):
+                raise Exception("Invalid")
+        except:
+            raise exceptions.ValidationError(detail=_("Cannot create task, processing node is not valid"))
+
+def check_project_reassign_perms(request):
+    if 'project' in request.data:
+        try:
+            get_and_check_project(request, request.data['project'], ('change_project', ), defer=True)
+        except exceptions.NotFound:
+            raise exceptions.PermissionDenied()
+
 
 class TaskViewSet(viewsets.ViewSet):
     """
@@ -107,7 +128,7 @@ class TaskViewSet(viewsets.ViewSet):
     A task represents a set of images and other input to be sent to a processing node.
     Once a processing node completes processing, results are stored in the task.
     """
-    queryset = models.Task.objects.all().select_related('project')
+    queryset = models.Task.objects.all().select_related('project', 'processing_node')
     
     parser_classes = (parsers.MultiPartParser, parsers.JSONParser, parsers.FormParser, )
     ordering_fields = '__all__'
@@ -229,17 +250,26 @@ class TaskViewSet(viewsets.ViewSet):
         bbox = request.query_params.get('bbox')
         if bbox is not None:
             try:
-                xmin, ymin, xmax, ymax = [float(v) for v in bbox.split(",")]
+                bbox = [float(v) for v in bbox.split(",")]
+                if len(bbox) != 4:
+                    raise ValueError()
             except:
                 raise exceptions.ValidationError("Invalid bbox parameter")   
 
-            geom = Polygon.from_bbox((xmin, ymin, xmax, ymax))
-            query &= Q(orthophoto_extent__intersects=geom) | \
-                     Q(dsm_extent__intersects=geom) | \
-                     Q(dtm_extent__intersects=geom)
-
         tasks = self.queryset.filter(query)
         tasks = filters.OrderingFilter().filter_queryset(self.request, tasks, self)
+
+        if bbox is not None:
+            def in_bbox(t):
+                for e in (t.orthophoto_extent, t.dsm_extent, t.dtm_extent):
+                    try:
+                        b = polygon_bbox(e)
+                    except Exception:
+                        b = None
+                    if b is not None and bbox_intersects(bbox, b):
+                        return True
+                return False
+            tasks = [t for t in tasks if in_bbox(t)]
         serializer = TaskSerializer(tasks, many=True)
         return Response(serializer.data)
 
@@ -295,6 +325,9 @@ class TaskViewSet(viewsets.ViewSet):
         except (ObjectDoesNotExist, ValidationError):
             raise exceptions.NotFound()
 
+        check_processing_node_perms(request)
+        check_project_reassign_perms(request)
+
         files = flatten_files(request.FILES)
         if len(files) == 0:
             raise exceptions.ValidationError(detail=_("No files uploaded"))
@@ -312,8 +345,12 @@ class TaskViewSet(viewsets.ViewSet):
             except ValueError:
                 raise exceptions.ValidationError(detail="chunkIndex is not an int")
             
+            uuid = re.sub('[^0-9a-zA-Z-]+', "", uuid)
+            if uuid == "":
+                raise exceptions.ValidationError(detail=_("Invalid uuid"))
+
             chunk_info = {
-                'uuid': re.sub('[^0-9a-zA-Z-]+', "", uuid),
+                'uuid': uuid,
                 'chunk_index': chunk_index,
                 'byte_offset': byte_offset,
                 'total_chunk_count': total_chunk_count,
@@ -357,6 +394,10 @@ class TaskViewSet(viewsets.ViewSet):
     
     def create(self, request, project_pk=None):
         project = get_and_check_project(request, project_pk, ('change_project', ))
+
+        # Check if user has permissions to set processing node
+        check_processing_node_perms(request)
+        check_project_reassign_perms(request)
 
         # Check if an alignment field is set to a valid task
         # this means a user wants to align this task with another
@@ -411,12 +452,11 @@ class TaskViewSet(viewsets.ViewSet):
         except (ObjectDoesNotExist, ValidationError):
             raise exceptions.NotFound()
 
+        # Check if user has permissions to set processing node
+        check_processing_node_perms(request)
+
         # Check that a user has access to reassign a project
-        if 'project' in request.data:
-            try:
-                get_and_check_project(request, request.data['project'], ('change_project', ), defer=True)
-            except exceptions.NotFound:
-                raise exceptions.PermissionDenied()
+        check_project_reassign_perms(request)
 
         serializer = TaskSerializer(task, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
@@ -449,12 +489,60 @@ class TaskNestedView(APIView):
         return task
 
 
-def download_file_response(request, filePath, content_disposition, download_filename=None):
+class RangeFileWrapper:
+    def __init__(self, file, length, blksize=8192):
+        self.file = file
+        self.remaining = length
+        self.blksize = blksize
+
+    def close(self):
+        if hasattr(self.file, 'close'):
+            self.file.close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.remaining <= 0:
+            raise StopIteration()
+        data = self.file.read(min(self.remaining, self.blksize))
+        if not data:
+            raise StopIteration()
+        self.remaining -= len(data)
+        return data
+
+
+def download_file_response(request, filePath, content_disposition, download_filename=None, accept_ranges=False):
     filename = os.path.basename(filePath)
-    if download_filename is None: 
+    if download_filename is None:
         download_filename = filename
     filesize = os.stat(filePath).st_size
     file = open(filePath, "rb")
+    content_type = mimetypes.guess_type(filename)[0] or "application/zip"
+
+    if accept_ranges:
+        # Handle single part range requests
+        range_match = re.match(r'^bytes=(\d+)-(\d*)$', request.META.get('HTTP_RANGE', ''))
+        if range_match:
+            start = int(range_match.group(1))
+            end = int(range_match.group(2)) if range_match.group(2) else filesize - 1
+
+            if start >= filesize:
+                file.close()
+                response = HttpResponse(status=416)
+                response['Content-Range'] = 'bytes */{}'.format(filesize)
+                return response
+
+            end = min(end, filesize - 1)
+            length = end - start + 1
+            file.seek(start)
+
+            response = StreamingHttpResponse(RangeFileWrapper(file, length), status=206, content_type=content_type)
+            response['Content-Range'] = 'bytes {}-{}/{}'.format(start, end, filesize)
+            response['Content-Disposition'] = "{}; filename={}".format(content_disposition, download_filename)
+            response['Content-Length'] = length
+            response['Accept-Ranges'] = 'bytes'
+            return response
 
     # More than 100mb, normal http response, otherwise stream
     # Django docs say to avoid streaming when possible
@@ -463,11 +551,14 @@ def download_file_response(request, filePath, content_disposition, download_file
         response = FileResponse(file)
     else:
         response = HttpResponse(FileWrapper(file),
-                                content_type=(mimetypes.guess_type(filename)[0] or "application/zip"))
+                                content_type=content_type)
 
-    response['Content-Type'] = mimetypes.guess_type(filename)[0] or "application/zip"
+    response['Content-Type'] = content_type
     response['Content-Disposition'] = "{}; filename={}".format(content_disposition, download_filename)
     response['Content-Length'] = filesize
+
+    if accept_ranges:
+        response['Accept-Ranges'] = 'bytes'
 
     # For testing
     if stream:
@@ -561,20 +652,19 @@ class TaskThumbnail(TaskNestedView):
             if ColorInterp.alpha in ci:
                 indexes += (ci.index(ColorInterp.alpha) + 1, )
             
+            cutline = None
             if task.crop is not None:
                 cutline, (minx, miny, maxx, maxy) = geom_transform_wkt_bbox(task.crop, raster, 'raster')
-
                 w = maxx - minx
                 h = maxy - miny
-                win = rasterio.windows.Window(minx, miny, w, h)
-                ratio = w / h
-                if ratio > 1:
-                    out_width = thumb_size
-                    out_height = int(thumb_size / ratio)
-                else:
-                    out_height = thumb_size
-                    out_width = int(thumb_size * ratio)
+                if w <= 0 or h <= 0:
+                    cutline = None
 
+            if cutline is not None:
+                win = rasterio.windows.Window(minx, miny, w, h)
+                d = max(w, h)
+                out_width = max(1, round(w * thumb_size / d))
+                out_height = max(1, round(h * thumb_size / d))
 
                 with WarpedVRT(raster, cutline=cutline, nodata=0) as vrt:
                     rgb = vrt.read(indexes=indexes, window=win, fill_value=0, out_shape=(
@@ -582,26 +672,25 @@ class TaskThumbnail(TaskNestedView):
                         out_height,
                         out_width,
                     ), resampling=rasterio.enums.Resampling.nearest)
-                img = np.zeros((len(indexes), thumb_size, thumb_size), dtype=rgb.dtype)
-                y_offset = (thumb_size - out_height) // 2
-                x_offset = (thumb_size - out_width) // 2
-
-                # Place the output image in the center
-                img[:, y_offset:y_offset + out_height, x_offset:x_offset + out_width] = rgb
             else:
                 w = raster.width
                 h = raster.height
                 d = max(w, h)
-                dw = (d - w) // 2
-                dh = (d - h) // 2
-                win = rasterio.windows.Window(-dw, -dh, d, d)
+                out_width = max(1, round(w * thumb_size / d))
+                out_height = max(1, round(h * thumb_size / d))
 
-                img = raster.read(indexes=indexes, window=win, boundless=True, fill_value=0, out_shape=(
+                rgb = raster.read(indexes=indexes, out_shape=(
                     len(indexes),
-                    thumb_size,
-                    thumb_size,
+                    out_height,
+                    out_width,
                 ), resampling=rasterio.enums.Resampling.nearest)
 
+            img = np.zeros((len(indexes), thumb_size, thumb_size), dtype=rgb.dtype)
+            y_offset = (thumb_size - out_height) // 2
+            x_offset = (thumb_size - out_width) // 2
+
+            # Place the output image in the center
+            img[:, y_offset:y_offset + out_height, x_offset:x_offset + out_width] = rgb
             img = img.transpose((1, 2, 0))
 
         if img.dtype != np.uint8:
@@ -632,6 +721,7 @@ class TaskThumbnail(TaskNestedView):
             res = HttpResponse(content_type="image/png")
 
         res['Content-Disposition'] = 'inline'
+        res['Cache-Control'] = 'no-store'
         res.write(output.getvalue())
         output.close()
 
@@ -658,7 +748,22 @@ class TaskAssets(TaskNestedView):
         if (not os.path.exists(asset_path)) or os.path.isdir(asset_path):
             raise exceptions.NotFound(_("Asset does not exist"))
 
-        return download_file_response(request, asset_path, 'inline')
+        # Enable accept ranges for .rad files
+        accept_ranges = asset_path[-4:].lower() == ".rad"
+
+        return download_file_response(request, asset_path, 'inline', accept_ranges=accept_ranges)
+
+"""
+Relative-to-center coordinates
+"""
+class TaskRtc(TaskNestedView):
+    def get(self, request, pk=None, project_pk=None):
+        """
+        Retrieve the georeferencing offset (relative-to-center coordinates) for a task
+        """
+        task = self.get_and_check_task(request, pk)
+
+        return Response({'coords': get_rtc_offset(task)}, status=status.HTTP_200_OK)
 
 """
 Task backup endpoint
@@ -693,6 +798,7 @@ class TaskAssetsImport(APIView):
         files = flatten_files(request.FILES)
         import_url = request.data.get('url', None)
         task_name = request.data.get('name', _('Imported Task'))
+        public = bool(serializers.BooleanField(default=False, allow_null=True).to_internal_value(request.data.get('public', '')))
 
         if not import_url and len(files) != 1:
             raise exceptions.ValidationError(detail=_("Cannot create task, you need to upload 1 file"))
@@ -719,6 +825,8 @@ class TaskAssetsImport(APIView):
             except ValueError:
                 raise exceptions.ValidationError(detail="Some parameters are not integers")
             uuid = re.sub('[^0-9a-zA-Z-]+', "", uuid)
+            if uuid == "":
+                raise exceptions.ValidationError(detail=_("Invalid uuid"))
 
             tmp_upload_file = os.path.join(settings.FILE_UPLOAD_TEMP_DIR, f"{uuid}.upload")
             if os.path.isfile(tmp_upload_file) and chunk_index == 0:
@@ -744,6 +852,7 @@ class TaskAssetsImport(APIView):
                                             name=task_name,
                                             import_url=import_url if import_url else "file://all.zip",
                                             status=status_codes.RUNNING,
+                                            public=public,
                                             pending_action=pending_actions.IMPORT)
             task.create_task_directories()
             destination_file = task.assets_path("all.zip")
@@ -761,7 +870,7 @@ class TaskAssetsImport(APIView):
                 # Move
                 shutil.move(tmp_upload_file, destination_file)
 
-            worker_tasks.process_task.delay(task.id)
+        worker_tasks.process_task.delay(task.id)
 
         serializer = TaskSerializer(task)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -831,13 +940,16 @@ class TaskExternalImportUpload(APIView):
         if asset_file_candidates is None: 
             raise exceptions.ValidationError(detail=_("Invalid file type"))
 
+        ext_aliases = {
+            '.tiff': '.tif'
+        }
         for f in asset_file_candidates:
-            if os.path.splitext(f)[1].lower() == file_ext.lower():
+            if os.path.splitext(f)[1].lower() == ext_aliases.get(file_ext.lower(), file_ext.lower()):
                 asset_file = f
                 break
 
         if asset_file is None:
-            raise exceptions.ValidationError(detail=_("Invalid file type"))
+            raise exceptions.ValidationError(detail=_("Invalid file type (extension mismatch)"))
 
         chunk_index = request.data.get('dzchunkindex')
         uuid = request.data.get('dzuuid') 
@@ -863,6 +975,8 @@ class TaskExternalImportUpload(APIView):
             except ValueError:
                 raise exceptions.ValidationError(detail=_("Some parameters are not integers"))
             uuid = re.sub('[^0-9a-zA-Z-]+', "", uuid)
+            if uuid == "":
+                raise exceptions.ValidationError(detail=_("Invalid uuid"))
 
             tmp_upload_file = os.path.join(tmp_upload_dir, f"{uuid}.upload")
             if os.path.isfile(tmp_upload_file) and chunk_index == 0:

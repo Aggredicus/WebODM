@@ -4,7 +4,8 @@ const types = {
     LENGTH: 1,
     AREA: 2,
     VOLUME: 3,
-    TEMPERATURE: 4
+    TEMPERATURE: 4,
+    PITCH: 5
 };
 
 const units = {
@@ -36,6 +37,13 @@ const units = {
       label: _("Feet"),
       type: types.LENGTH
     },
+    inches:{
+      factor: 100 / 2.54,
+      abbr: 'in',
+      round: 2,
+      label: _("Inches"),
+      type: types.LENGTH
+    },
     hectares: {
       factor: 0.0001,
       abbr: 'ha',
@@ -60,7 +68,7 @@ const units = {
     centimeters: {
       factor: 100,
       abbr: 'cm',
-      round: 1,
+      round: 2,
       label: _("Centimeters"),
       type: types.LENGTH
     },
@@ -160,6 +168,26 @@ const units = {
         round: 1,
         label: _("Fahrenheit"),
         type: types.TEMPERATURE
+    },
+    degrees:{
+        conversion:{
+            forward: degrees => degrees,
+            backward: degrees => degrees
+        },
+        abbr: '°',
+        round: 1,
+        label: _("Degrees"),
+        type: types.PITCH
+    },
+    rise12:{
+        conversion:{
+            forward: degrees => Math.tan(degrees * Math.PI / 180) * 12,
+            backward: rise => Math.atan(rise / 12) * 180 / Math.PI
+        },
+        abbr: '/12',
+        round: 1,
+        label: _("Rise Over 12"),
+        type: types.PITCH
     }
 };
 
@@ -178,7 +206,7 @@ class ValueUnit{
         parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
         withCommas = parts.join(".");
 
-        return `${withCommas} ${this.unit.abbr}`;
+        return `${withCommas}${this.unit.type === types.PITCH ? "" : " "}${this.unit.abbr}`;
     }
 }
 
@@ -197,6 +225,7 @@ class UnitSystem{
     areaUnit(sqmeters, opts = {}){ throw new Error("Not implemented"); }
     volumeUnit(cbmeters, opts = {}){ throw new Error("Not implemented"); }
     temperatureUnit(celsius, opts = {}){ throw new Error("Not implemented"); }
+    pitchUnit(degrees, opts = {}){ throw new Error("Not implemented"); }
     
     getName(){ throw new Error("Not implemented"); }
     getKey(){ throw new Error("Not implemented"); }
@@ -240,6 +269,15 @@ class UnitSystem{
         const val = unit.conversion.forward(celsius);
         return new ValueUnit(val, unit);
     }
+
+    pitch(degrees, opts = {}){
+        degrees = parseFloat(degrees);
+        if (isNaN(degrees)) return new NanUnit();
+
+        const unit = this.pitchUnit(degrees, opts);
+        const val = unit.conversion.forward(degrees);
+        return new ValueUnit(val, unit);
+    }
 };
 
 function toMetric(valueUnit, unit){
@@ -269,6 +307,8 @@ function toMetric(valueUnit, unit){
         return new ValueUnit(val, units.cbmeters);
     }else if (unit.type === types.TEMPERATURE){
         return new ValueUnit(val, units.celsius);
+    }else if (unit.type === types.PITCH){
+        return new ValueUnit(val, units.degrees);
     }else{
         throw new Error(`Unrecognized unit type: ${unit.type}`);
     }
@@ -285,6 +325,7 @@ class MetricSystem extends UnitSystem{
 
     lengthUnit(meters, opts = {}){
         if (opts.fixedUnit) return units.meters;
+        if (opts.gsd) return units.centimeters;
 
         if (meters < 1) return units.centimeters;
         else if (meters >= 1000) return units.kilometers;
@@ -306,6 +347,10 @@ class MetricSystem extends UnitSystem{
     temperatureUnit(celsius, opts = {}){
         return units.celsius;
     }
+
+    pitchUnit(degrees, opts = {}){
+        return units.degrees;
+    }
 }
 
 class ImperialSystem extends UnitSystem{
@@ -323,6 +368,10 @@ class ImperialSystem extends UnitSystem{
 
     sqfeet(){
         return units.sqfeet;
+    }
+
+    inches(){
+        return units.inches;
     }
 
     miles(){
@@ -343,6 +392,7 @@ class ImperialSystem extends UnitSystem{
     
     lengthUnit(meters, opts = {}){
         if (opts.fixedUnit) return this.feet();
+        if (opts.gsd) return this.inches();
 
         const feet = this.feet().factor * meters;
         if (feet >= 5280) return this.miles();
@@ -365,6 +415,10 @@ class ImperialSystem extends UnitSystem{
     temperatureUnit(celsius, opts = {}){
         return units.fahrenheit;
     }
+
+    pitchUnit(degrees, opts = {}){
+        return units.rise12;
+    }
 }
 
 class ImperialUSSystem extends ImperialSystem{
@@ -382,6 +436,10 @@ class ImperialUSSystem extends ImperialSystem{
 
     sqfeet(){
         return units.sqfeet_us;
+    }
+
+    inches(){
+        return units.inches;
     }
 
     miles(){
